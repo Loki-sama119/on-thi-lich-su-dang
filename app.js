@@ -89,6 +89,136 @@ function move(i) {
   position = i; render();
   el('question-title')?.focus();
 }
+const dragDrafts = new Map();
+const groupedMatches = new Set(['3-36','3-38','4-39']);
+function renderDragMatch(form, q, solved, savedAnswer) {
+  const grouped = groupedMatches.has(q.id);
+  const given = solved ? savedAnswer : dragDrafts.get(q.id);
+  const counts = {chips: grouped ? q.rows.length : q.options.length, slots: grouped ? q.options.length : q.rows.length};
+  let assignments = Array.from({length:q.rows.length}, (_,i)=>Number.isInteger(given?.[i]) ? given[i] : -1);
+  let selected = -1, dragging = -1;
+  const prompt=add(form,'p',grouped
+    ? 'Kéo các thẻ vào đúng cột. Bạn cũng có thể bấm một thẻ rồi bấm tên cột.'
+    : 'Kéo các thẻ vào từng ô tương ứng. Bạn cũng có thể bấm một thẻ rồi bấm tên ô.','hint');
+  prompt.id='drag-instructions';
+  const layout=add(form,'div',undefined,'drag-match'+(grouped?' drag-groups':''));
+  const bankArea=add(layout,'div',undefined,'drag-bank');
+  const bankHeader=add(bankArea,'div',undefined,'drag-bank-header');
+  add(bankHeader,'strong','Khay đáp án');
+  const returnButton=add(bankHeader,'button','Trả thẻ về khay','drag-return ghost');
+  returnButton.type='button';
+  returnButton.hidden=solved;
+  const bank=add(bankArea,'div',undefined,'drag-bank-list');
+  const targets=add(layout,'div',undefined,'drag-targets');
+  const grids=[];
+  for (let slot=0;slot<counts.slots;slot++) {
+    const zone=add(targets,'div',undefined,'drag-zone');
+    const label=grouped ? q.options[slot] : q.rows[slot];
+    const title=add(zone,solved?'strong':'button',label,'drag-target');
+    if(!solved){
+      title.type='button';
+      title.dataset.target=slot;
+      title.setAttribute('aria-describedby','drag-instructions');
+      zone.dataset.zone=slot;
+    }
+    grids.push(add(zone,'div',undefined,'drag-zone-list'));
+  }
+  const status=add(form,'p',undefined,'drag-status');
+  status.setAttribute('role','status');
+  status.setAttribute('aria-live','polite');
+  const names=grouped?q.rows:q.options;
+  const chipOrder=optionOrder(grouped ? {...q,id:q.id+'-group-chips',options:q.rows} : q, counts.chips);
+  function labelOf(zone) {return zone<0?'khay đáp án':grouped?q.options[zone]:q.rows[zone];}
+  function displayChip(parent,index,zone) {
+    const chip=add(parent,solved?'span':'button',names[index],'drag-chip');
+    chip.dataset.chip=index;
+    if (solved){
+      if(zone>=0)chip.classList.add((grouped?q.correct[index]===zone:q.correct[zone]===index)?'drag-good':'drag-bad');
+      return;
+    }
+    chip.type='button';
+    chip.draggable=true;
+    chip.setAttribute('aria-pressed',String(selected===index));
+  }
+  function redraw(focus=-1) {
+    const bankOnly=chipOrder.filter(i=>grouped?assignments[i]<0:!assignments.includes(i));
+    bank.replaceChildren();
+    bankOnly.forEach(i=>displayChip(bank,i,-1));
+    if (!bankOnly.length) add(bank,'small','Không còn thẻ trong khay.','drag-empty');
+    for(let slot=0;slot<grids.length;slot++){
+      const group=grids[slot];
+      group.replaceChildren();
+      const list=grouped ? chipOrder.filter(i=>assignments[i]===slot) : assignments[slot]<0 ? [] : [assignments[slot]];
+      if(!list.length)add(group,'small',solved?'Chưa ghép thẻ':'Thả thẻ hoặc chọn ô này','drag-empty');
+      list.forEach(i=>displayChip(group,i,slot));
+    }
+    returnButton.disabled=selected<0 || (grouped?assignments[selected]<0:!assignments.includes(selected));
+    if(focus>=0)layout.querySelector('[data-chip="'+focus+'"]')?.focus();
+  }
+  function place(chip,zone) {
+    if(solved || !Number.isInteger(chip) || chip<0 || chip>=counts.chips || zone < -1 || zone>=counts.slots)return;
+    if(grouped) assignments[chip]=zone;
+    else {
+      const previous=assignments.indexOf(chip);
+      if(previous>=0) assignments[previous]=-1;
+      if(zone>=0) assignments[zone]=chip;
+    }
+    dragDrafts.set(q.id,assignments.slice());
+    selected=-1;
+    redraw(chip);
+    status.textContent='Đã chuyển thẻ đến '+labelOf(zone)+'.';
+  }
+  if(!solved){
+    layout.addEventListener('click',event=>{
+      const chip=event.target.closest('button[data-chip]');
+      const target=event.target.closest('button[data-target]');
+      if(chip){
+        const n=Number(chip.dataset.chip);
+        selected=selected===n?-1:n;
+        redraw(n);
+        status.textContent=selected<0?'Đã bỏ chọn thẻ.':'Đã chọn thẻ. Bấm tên '+(grouped?'cột':'ô')+' để đặt.';
+      }else if(target){
+        if(selected<0){status.textContent='Hãy chọn một thẻ trước rồi bấm mục cần ghép.';return;}
+        place(selected,Number(target.dataset.target));
+      }else if(event.target.closest('.drag-return') && selected>=0) place(selected,-1);
+    });
+    layout.addEventListener('keydown',event=>{
+      if(event.key==='Escape'&&selected>=0){const restore=selected;selected=-1;redraw(restore);status.textContent='Đã bỏ chọn thẻ.';}
+    });
+    layout.addEventListener('dragstart',event=>{
+      const chip=event.target.closest('button[data-chip]');
+      if(!chip || !event.dataTransfer)return;
+      dragging=Number(chip.dataset.chip);
+      event.dataTransfer.effectAllowed='move';
+      event.dataTransfer.setData('text/plain',chip.textContent);
+    });
+    function destination(node){return node.closest('.drag-zone, .drag-bank');}
+    function clearDrag(){layout.querySelectorAll('.drop-active').forEach(x=>x.classList.remove('drop-active'));}
+    layout.addEventListener('dragover',event=>{
+      const target=destination(event.target);
+      if(dragging<0 || !target)return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect='move';
+      clearDrag();
+      target.classList.add('drop-active');
+    });
+    layout.addEventListener('dragleave',event=>{
+      const target=destination(event.target);
+      if(target && !target.contains(event.relatedTarget))target.classList.remove('drop-active');
+    });
+    layout.addEventListener('drop',event=>{
+      const target=destination(event.target);
+      if(dragging<0 || !target)return;
+      event.preventDefault();
+      const chip=dragging; dragging=-1; clearDrag();
+      place(chip,target.classList.contains('drag-bank')?-1:Number(target.dataset.zone));
+    });
+    layout.addEventListener('dragend',()=>{dragging=-1;clearDrag();});
+  }
+  redraw();
+  return ()=>assignments.slice();
+}
+
 function render(focus = false, draft = []) {
   const qs = part(current), q = queue[position], [done,good,total] = lessonStats(current);
   const wrongCount = qs.filter(x => graded(x) && answer(x) && !same(answer(x),x.correct)).length;
@@ -115,7 +245,10 @@ function render(focus = false, draft = []) {
   const options=q.type==='tf'?['Đúng','Sai']:q.options;
   const order=optionOrder(q, options.length);
   let values=[];
-  if (checks) {
+  let readDrag;
+  if(q.type==='match') {
+    readDrag=renderDragMatch(form,q,solved,currentAnswer);
+  } else if (checks) {
     add(form,'p',q.type==='multiple' ? 'Chọn '+q.correct.length+' phương án rồi kiểm tra.' : 'Chọn một phương án rồi kiểm tra.','hint');
     order.forEach((i, viewIndex)=>{
       const op=options[i];
@@ -141,9 +274,9 @@ function render(focus = false, draft = []) {
     const error=add(form,'p','','hint');error.setAttribute('role','alert');
     form.addEventListener('submit', e=>{
       e.preventDefault();
-      const chosen=checks?values.filter(x=>x.checked).map(x=>+x.value).sort((a,b)=>a-b):values.map(x=>x.value===''?-1:+x.value);
+      const chosen=readDrag?readDrag():checks?values.filter(x=>x.checked).map(x=>+x.value).sort((a,b)=>a-b):values.map(x=>x.value===''?-1:+x.value);
       if(chosen.length!==q.correct.length || chosen.includes(-1)) {error.textContent=checks?'Hãy chọn đúng số phương án yêu cầu trước khi kiểm tra.':'Hãy trả lời đầy đủ trước khi kiểm tra.';return;}
-      saved[q.id]=chosen;store();render(true);
+      saved[q.id]=chosen;dragDrafts.delete(q.id);store();render(true);
     });
   } else {
     const good= same(currentAnswer,q.correct);
@@ -158,7 +291,7 @@ function render(focus = false, draft = []) {
     add(fb,'p','Đáp án theo tài liệu:');
     const ul=add(fb,'ul');correct.forEach(x=>add(ul,'li',x));
     const retry=add(root,'button','Thử lại câu này','ghost');retry.type='button';
-    retry.addEventListener('click',()=>{delete saved[q.id];store();render();el('question-title')?.focus();});
+    retry.addEventListener('click',()=>{delete saved[q.id];dragDrafts.delete(q.id);store();render();el('question-title')?.focus();});
     if(focus)fb.focus();
   }
 }
@@ -184,7 +317,7 @@ el('mistakes').addEventListener('click',()=>{
 });
 el('reset').addEventListener('click',()=>{
   if(!window.confirm('Xóa tiến độ của Bài '+current+' trên trình duyệt này?'))return;
-  for(const q of part(current))delete saved[q.id];
+  for(const q of part(current)){delete saved[q.id];dragDrafts.delete(q.id);}
   store();start(current);
 });
 library();
